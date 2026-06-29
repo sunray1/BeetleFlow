@@ -23,11 +23,18 @@ python pipeline/1_detection/detection_beetles.py \
 
 ### Cropping
 
-Modify the paths in `1_sort_and_crop.py`, `2_match_metadata.py`, and `3_check_matching.py`, then run:
 ```bash
-python 1_sort_and_crop.py
-python 2_match_metadata.py
-python 3_check_matching.py
+python pipeline/2_cropping/1_sort_and_crop.py \
+  --input-dir /path/to/input/tray/image/dir \
+  --output-dir /path/to/output/dir \
+  --csv-file /path/to/output/dir/GDino-Detection-Stats.csv
+  
+python pipeline/2_cropping/2_match_metadata.py \
+  --main-csv-path /path/to/all/individual/metadata.csv \
+  --main-folder-path /path/to/output/dir
+  
+python pipeline/2_cropping/3_check_matching.py \
+  --main-folder-path /path/to/output/dir
 ```
 
 ### Segmentation

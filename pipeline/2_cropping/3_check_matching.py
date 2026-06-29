@@ -1,5 +1,6 @@
 import pandas as pd
 import os
+import argparse
 
 def check_image_count(main_folder_path):
     mismatched_folders = []
@@ -45,6 +46,9 @@ def check_image_count(main_folder_path):
                 f.write(folder + '\n')
         print(f"Finish saving: {log_file_path}")
 
-if __name__ == '__main__':
-    main_folder_path = '/Output/Trays_Cropped'
-    check_image_count(main_folder_path)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Check image counts")
+    parser.add_argument("--main-folder-path", default="/Output/Trays_Cropped", help="Directory containing cropped image folders")
+    args = parser.parse_args()
+
+    check_image_count(args.main_folder_path)

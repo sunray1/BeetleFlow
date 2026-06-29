@@ -2,6 +2,7 @@ import pandas as pd
 import ast
 from PIL import Image, ImageDraw, ImageFont
 import os
+import argparse
 
 def sort_boxes(boxes):
     if not boxes:
@@ -31,7 +32,7 @@ def sort_boxes(boxes):
 
 def main(input_dir, output_dir, csv_file_path):
     os.makedirs(output_dir, exist_ok=True)
-    font = ImageFont.truetype("ARIAL.TTF", 100)
+    font = ImageFont.truetype("/usr/share/fonts/truetype/arial/arial.ttf", 200)
     df = pd.read_csv(csv_file_path)
 
     print(f"Finish reading CSV, processing {len(df)} images...")
@@ -79,8 +80,7 @@ def main(input_dir, output_dir, csv_file_path):
 
                 draw.rectangle(box, outline="red", width=5)
                 text_bbox = draw.textbbox((box[0], box[1]), number, font=font)
-                draw.rectangle(text_bbox, fill="red")
-                draw.text((box[0], box[1]), number, fill="white", font=font)
+                draw.text((box[0], box[1]), number, fill="red", font=font)
 
                 cropped_image = img.crop(box)
                 cropped_image_path = os.path.join(single_images_dir, f"{number}{original_ext}")
@@ -97,7 +97,10 @@ def main(input_dir, output_dir, csv_file_path):
     print(f"\nAll done, {num_images} images processed.")
 
 if __name__ == "__main__":
-    input_dir = '/Input/Images/Trays'
-    output_dir = '/Output/Trays_Cropped'
-    csv_file_path = '/Output/GDino-Detection-Stats.csv'
-    main(input_dir, output_dir, csv_file_path)
+    parser = argparse.ArgumentParser(description="Crop tray detections")
+    parser.add_argument("--input-dir", default="/Input/Images/Trays", help="Directory containing tray images")
+    parser.add_argument("--output-dir", default="/Output/Trays_Cropped", help="Directory to save cropped images")
+    parser.add_argument("--csv-file", default="/Output/GDino-Detection-Stats.csv", help="Path to GDino-Detection-Stats.csv")
+    args = parser.parse_args()
+    
+    main(args.input_dir, args.output_dir, args.csv_file)

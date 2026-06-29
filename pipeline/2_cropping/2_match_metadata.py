@@ -1,5 +1,6 @@
 import pandas as pd
 import os
+import argparse
 
 def distribute_metadata(main_csv_path, main_folder_path):
     df = pd.read_csv(main_csv_path)
@@ -28,7 +29,10 @@ def distribute_metadata(main_csv_path, main_folder_path):
                 f.write(image_name + '\n')
         print(f"Finish saving: {log_file_path}")
 
-if __name__ == '__main__':
-    main_csv_path = '/Input/allIndividuals.csv'
-    main_folder_path = '/Output/Trays_Cropped'
-    distribute_metadata(main_csv_path, main_folder_path)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Distribute metadata")
+    parser.add_argument("--main-csv-path", default="/Input/allIndividuals.csv", help="Path to the main metadata CSV")
+    parser.add_argument("--main-folder-path", default="/Output/Trays_Cropped", help="Directory containing cropped image folders")
+    args = parser.parse_args()
+
+    distribute_metadata(args.main_csv_path, args.main_folder_path)
