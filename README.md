@@ -15,10 +15,20 @@ Beetle part segmentation dataset is available [here](data/) (both 5-class and 9-
 ### Detection
 
 ```bash
-python pipeline/1_detection/detection_beetles.py \
+python pipeline/1_detection/1_detection_beetles.py \
     --image-dir=/path/to/input/tray/image/dir \
     --output-dir=/path/to/output/dir \
     --metadata-file /path/to/all/individual/metadata.csv
+    
+python pipeline/1_detection/2_stat_report.py \
+    --output-dir=/path/to/output/detections \
+    
+python pipeline/1_detection/3_crop_all_beetles.py \
+    --input-dir=/path/to/input/tray/image/dir \
+    --output-dir=/path/to/output/dir \
+    --detection-csv=/path/to/output/detections/GDino-Detection-Stats.csv \
+    --metadata-file=/path/to/all/individual/metadata.csv \
+    --name-field=fieldNameInMetadataForRenamingCroppedImages
 ```
 
 ### Cropping
