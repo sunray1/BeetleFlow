@@ -1,4 +1,4 @@
-# BeetleFlow: An Integrative Deep Learning Pipeline for Beetle Image Processing
+# BeetleFlow: An Integrative Deep Learning Pipeline for Beetle Image Processing [![DOI](https://zenodo.org/badge/1066041497.svg)](https://doi.org/10.5281/zenodo.21251293)
 
 ![main figure](assets/pipeline.png)
 
@@ -7,8 +7,10 @@
 - [ ] Provide checkpoint downloads
 - [ ] Add installation guide
 
-## 📊 Dataset
-Beetle part segmentation dataset is available [here](data/) (both 5-class and 9-class).
+## 📊 Dataset and Checkpoints
+Dataset for beetle part segmentation is available [here](data/) (both 5-class and 9-class).
+
+Mask2Former checkpoints for beetle part segmentation are available [here](https://huggingface.co/imageomics/BeetleFlow) (both 5-class and 9-class).
 
 ## 🧑‍💻 Usage
 
@@ -63,6 +65,8 @@ Though the code in this repository is shared under an [MIT License](https://gith
 
 ## Acknowledgments
 
+This work was in part conceived at [Funcapalooza](https://github.com/Imageomics/FuncaPalooza-2025).
+
 This work uses data from the [Beetles as Sentinel Taxa: Predicting drought conditions from NEON specimen imagery dataset](https://huggingface.co/datasets/imageomics/sentinel-beetles). If you make use of the data, please be sure to cite the original source:
 
 BibTeX:
@@ -72,10 +76,10 @@ BibTeX:
     S M Rayeed and Fangxun Liu and David Carlyn and Connor Kilrain and Jiaman Wu and Chandra Earl and Hilmar Lapp 
     and Kayla I. Perry and Charles Stewart and Matthew J. Thompson and Elizabeth G. Campolongo and Wei-Lun Chao and
     Eric R. Sokol and Sydne Record},
-  title = {Beetles as Sentinel Taxa: Predicting drought conditions from {NEON} specimen imagery},
-  year = {2025},
+  title = {Beetles as Sentinel Taxa: Predicting drought conditions from {NEON} specimen imagery (Revision 5026be7)},
+  year = {2026},
   url = {https://huggingface.co/datasets/imageomics/sentinel-beetles},
-  doi = {<doi once generated>},
+  doi = {10.57967/hf/8716},
   publisher = {Hugging Face}
 }
 ```
