@@ -2,6 +2,10 @@ import argparse
 import logging
 import os
 import warnings
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from threading import Lock
 from time import perf_counter
 
 warnings.filterwarnings("ignore")
@@ -23,7 +27,12 @@ class Detection:
         self.model_id = model_id
         self.dino_prompt = dino_prompt
         self.metadata_file = metadata_file
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available() else torch.device("cpu")
+        )
+        # Share the processors and run one model call at a time.
+        self._inference_lock = Lock()
         self.df = self._load_metadata() if metadata_file else None
         logger.info("Loading Grounding DINO model %s on %s", model_id, self.device)
         self.processor = AutoProcessor.from_pretrained(model_id)
@@ -156,6 +165,22 @@ class Detection:
         y2 = min(image_height, max(y2s) + padding)
         return x1, y1, x2, y2
 
+    def _predict_boxes(self, image, text, threshold):
+        with self._inference_lock, torch.no_grad():
+            inputs = self.processor(images=image, text=text, return_tensors="pt").to(self.device)
+            outputs = self.model(**inputs)
+            detections = self.processor.post_process_grounded_object_detection(
+                outputs,
+                inputs.input_ids,
+                threshold=threshold,
+                target_sizes=[image.size[::-1]],
+            )
+            return [
+                (box, score)
+                for result in detections
+                for box, score in zip(result["boxes"].tolist(), result["scores"].tolist())
+            ]
+
     def count_x_in_image(self, image):
         logger.info("Running LLaVA beetle presence check")
         try:
@@ -179,11 +204,11 @@ class Detection:
                     ],
                 },
             ]
-            prompt = self.llava_processor.apply_chat_template(conversation, add_generation_prompt=True)
-            inputs = self.llava_processor(text=prompt, images=resized_image, return_tensors="pt").to(self.device)
-            with torch.no_grad():
+            with self._inference_lock, torch.no_grad():
+                prompt = self.llava_processor.apply_chat_template(conversation, add_generation_prompt=True)
+                inputs = self.llava_processor(text=prompt, images=resized_image, return_tensors="pt").to(self.device)
                 output = self.llava_model.generate(**inputs, max_new_tokens=100, do_sample=False)
-            response = self.llava_processor.decode(output[0], skip_special_tokens=True)
+                response = self.llava_processor.decode(output[0], skip_special_tokens=True)
             assistant_response = response.split("ASSISTANT:")[-1].strip()
             answer = assistant_response.split()[-1]
             logger.info("LLaVA presence check returned %s", answer)
@@ -192,201 +217,203 @@ class Detection:
             logger.exception("LLaVA processing failed. Using NO for the presence check.")
             return "NO"  # Default to NO on error to avoid blocking automation
 
-    def detect_objects(self, text="a beetle.", threshold=0.2, min_size_ratio=0.03, max_size_ratio=0.15):
+    def _detect_image(
+        self, image_number, image_path, actual_count, *, text, threshold, min_size_ratio, max_size_ratio
+    ):
+        image_started = perf_counter()
+        logger.info("Processing image %d (%s)", image_number, image_path)
+        with Image.open(image_path) as source_image:
+            image = source_image.convert("RGB")
+        img_width, img_height = image.size
+        logger.debug("Image dimensions %d x %d", img_width, img_height)
+        img_area = img_width * img_height
+        base_name = os.path.splitext(os.path.basename(image_path))[0]
+        actual_display = actual_count if actual_count is not None else "N/A"
+        all_filtered_boxes = []
+        current_image = image.copy()
+        region = None
+        check_flag = 0
+        merge_flag = 0
+
+        # Create subfolder for this image
+        subfolder_path = os.path.join(self.output_dir, base_name)
+        os.makedirs(subfolder_path, exist_ok=True)
+
+        # Initial Grounding DINO run
+        logger.info("Running initial Grounding DINO pass")
+        candidates = self._predict_boxes(current_image, text, threshold)
+        filtered_boxes = []
+        for box, score in candidates:
+            x1, y1, x2, y2 = box
+            box_area = (x2 - x1) * (y2 - y1)
+            size_ratio = box_area / img_area
+            if min_size_ratio <= size_ratio <= max_size_ratio:
+                filtered_boxes.append({'box': box, 'score': score, 'size_ratio': size_ratio})
+        logger.debug(
+            "Initial pass returned %d candidate boxes and %d passed the size filter",
+            len(candidates), len(filtered_boxes),
+        )
+        filtered_boxes = self.filter_overlapping_boxes(filtered_boxes)
+        filtered_boxes = self.filter_contained_boxes(filtered_boxes)
+        all_filtered_boxes.extend(filtered_boxes)
+        detected_count = len(all_filtered_boxes)
+        logger.info("Initial pass kept %d boxes (ground truth %s)", detected_count, actual_display)
+
+        # Save cropped beetle images from initial run
+        for i, detection in enumerate(all_filtered_boxes, 1):
+            x1, y1, x2, y2 = [int(coord) for coord in detection['box']]
+            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(img_width, x2), min(img_height, y2)
+            cropped_image = image.crop((x1, y1, x2, y2))
+            crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
+            cropped_image.save(crop_output_path, format='PNG')
+            logger.debug("Saved crop to %s", crop_output_path)
+
+        # Whiteout detected boxes
+        if filtered_boxes:
+            current_image = self.whiteout_boxes(current_image, [det['box'] for det in filtered_boxes])
+            region = self.get_bounding_region([det['box'] for det in filtered_boxes], img_width, img_height)
+
+        if actual_count is not None:
+            retry = 0
+            while detected_count < actual_count:
+                retry += 1
+                logger.info(
+                    "Running Grounding DINO retry %d (detected %d of %d)",
+                    retry, detected_count, actual_count,
+                )
+                if region:
+                    logger.debug("Searching masked region %s", region)
+                    x1, y1, x2, y2 = region
+                    region_image = current_image.crop((x1, y1, x2, y2))
+                else:
+                    logger.debug("Searching the full masked image")
+                    region_image = current_image
+                candidates = self._predict_boxes(region_image, text, threshold)
+                new_boxes = []
+                for box, score in candidates:
+                    x1_b, y1_b, x2_b, y2_b = box
+                    box_area = (x2_b - x1_b) * (y2_b - y1_b)
+                    size_ratio = box_area / img_area
+                    if size_ratio <= max_size_ratio:
+                        if region:
+                            x1_b += x1
+                            x2_b += x1
+                            y1_b += y1
+                            y2_b += y1
+                        new_boxes.append({
+                            'box': [x1_b, y1_b, x2_b, y2_b],
+                            'score': score,
+                            'size_ratio': size_ratio
+                        })
+                logger.debug(
+                    "Retry %d returned %d candidate boxes and %d passed the size filter",
+                    retry, len(candidates), len(new_boxes),
+                )
+                new_boxes = self.filter_overlapping_boxes(new_boxes)
+                new_boxes = self.filter_contained_boxes(new_boxes)
+                if not new_boxes:
+                    logger.info("Retry %d kept no new boxes. Stopping retries.", retry)
+                    break
+                all_filtered_boxes.extend(new_boxes)
+                detected_count = len(all_filtered_boxes)
+                logger.info(
+                    "Retry %d added %d boxes (detected %d of %d)",
+                    retry, len(new_boxes), detected_count, actual_count,
+                )
+                # Save new cropped beetle images
+                for i, detection in enumerate(new_boxes, len(all_filtered_boxes) - len(new_boxes) + 1):
+                    x1, y1, x2, y2 = [int(coord) for coord in detection['box']]
+                    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(img_width, x2), min(img_height, y2)
+                    cropped_image = image.crop((x1, y1, x2, y2))
+                    crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
+                    cropped_image.save(crop_output_path, format='PNG')
+                    logger.debug("Saved crop to %s", crop_output_path)
+                current_image = self.whiteout_boxes(current_image, [det['box'] for det in new_boxes])
+                region = self.get_bounding_region([det['box'] for det in all_filtered_boxes], img_width, img_height)
+
+            llava_response = self.count_x_in_image(current_image).upper()
+            check_flag = int(llava_response == "YES")
+            merge_flag = int(detected_count > actual_count and llava_response == "NO")
+
+        detection_coords = [det['box'] for det in all_filtered_boxes]
+        count_record = {
+            "filename": base_name + ".png",
+            "actual": actual_count,
+            "detected": detected_count,
+            "Check?": check_flag,
+            "Merge?": merge_flag,
+            "detections": detection_coords
+        }
+
+        if all_filtered_boxes:
+            draw_image = image.copy()
+            draw = ImageDraw.Draw(draw_image)
+            for detection in all_filtered_boxes:
+                x1, y1, x2, y2 = detection['box']
+                score = detection['score']
+                draw.rectangle([x1, y1, x2, y2], outline="red", width=4)
+                draw.text((x1, y1 - 20), f"{score:.2f}", fill="red")
+            output_path = os.path.join(self.output_dir, f"{base_name}.png")
+            draw_image.save(output_path, format='PNG')
+            logger.debug("Saved annotated image to %s", output_path)
+
+        logger.info(
+            "Finished %s in %.1fs (ground truth %s, detected %d, check %d, merge %d)",
+            base_name, perf_counter() - image_started, actual_display,
+            detected_count, check_flag, merge_flag,
+        )
+        return image_path, all_filtered_boxes, count_record
+
+    def _iter_detections(self, detect_image, workers):
+        images = enumerate(self.image_paths, start=1)
+        if workers == 1:
+            for image_number, image_path in images:
+                yield detect_image(image_number, image_path, self.extract_ground_truth(image_path))
+            return
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="image") as executor:
+            pending = OrderedDict()
+            # Queue extra jobs while results are collected in input order.
+            max_pending = 2 * workers
+            try:
+                for image_number, image_path in images:
+                    output_name = os.path.normcase(os.path.splitext(os.path.basename(image_path))[0])
+                    # Images with the same output name must write in input order.
+                    while len(pending) >= max_pending or output_name in pending:
+                        _, future = pending.popitem(last=False)
+                        yield future.result()
+
+                    actual_count = self.extract_ground_truth(image_path)
+                    pending[output_name] = executor.submit(detect_image, image_number, image_path, actual_count)
+
+                for future in pending.values():
+                    yield future.result()
+            finally:
+                for future in pending.values():
+                    future.cancel()
+
+    def detect_objects(
+        self, text="a beetle.", threshold=0.2, min_size_ratio=0.03, max_size_ratio=0.15, *, workers=1
+    ):
+        if workers < 1:
+            raise ValueError("workers must be at least 1")
+
         os.makedirs(self.output_dir, exist_ok=True)
         results = {}
         count_records = []
+        logger.info("Processing images with up to %d workers", workers)
         logger.debug(
             "Grounding DINO prompt %r, score threshold %.2f, initial box area ratios %.2f to %.2f",
             text, threshold, min_size_ratio, max_size_ratio,
         )
 
-        for image_number, image_path in enumerate(self.image_paths, start=1):
-            image_started = perf_counter()
-            logger.info("Processing image %d (%s)", image_number, image_path)
-            image = Image.open(image_path).convert("RGB")
-            img_width, img_height = image.size
-            logger.debug("Image dimensions %d x %d", img_width, img_height)
-            img_area = img_width * img_height
-            base_name = os.path.splitext(os.path.basename(image_path))[0]
-            actual_count = self.extract_ground_truth(image_path)
-            actual_display = actual_count if actual_count is not None else "N/A"
-            all_filtered_boxes = []
-            current_image = image.copy()
-            region = None
-            check_flag = 0
-            merge_flag = 0
-
-            # Create subfolder for this image
-            subfolder_path = os.path.join(self.output_dir, base_name)
-            os.makedirs(subfolder_path, exist_ok=True)
-
-            # Initial Grounding DINO run
-            logger.info("Running initial Grounding DINO pass")
-            inputs = self.processor(images=current_image, text=text, return_tensors="pt").to(self.device)
-            with torch.no_grad():
-                outputs = self.model(**inputs)
-            detection_results = self.processor.post_process_grounded_object_detection(
-                outputs,
-                inputs.input_ids,
-                threshold=threshold,
-                target_sizes=[current_image.size[::-1]]
-            )
-            filtered_boxes = []
-            for result in detection_results:
-                boxes = result["boxes"]
-                scores = result["scores"]
-                for box, score in zip(boxes, scores):
-                    x1, y1, x2, y2 = box.tolist()
-                    box_area = (x2 - x1) * (y2 - y1)
-                    size_ratio = box_area / img_area
-                    if min_size_ratio <= size_ratio <= max_size_ratio:
-                        filtered_boxes.append({
-                            'box': [x1, y1, x2, y2],
-                            'score': score.item(),
-                            'size_ratio': size_ratio
-                        })
-            logger.debug(
-                "Initial pass returned %d candidate boxes and %d passed the size filter",
-                sum(len(result["boxes"]) for result in detection_results), len(filtered_boxes),
-            )
-            filtered_boxes = self.filter_overlapping_boxes(filtered_boxes)
-            filtered_boxes = self.filter_contained_boxes(filtered_boxes)
-            all_filtered_boxes.extend(filtered_boxes)
-            detected_count = len(all_filtered_boxes)
-            logger.info("Initial pass kept %d boxes (ground truth %s)", detected_count, actual_display)
-
-            # Save cropped beetle images from initial run
-            for i, detection in enumerate(all_filtered_boxes, 1):
-                x1, y1, x2, y2 = [int(coord) for coord in detection['box']]
-                x1, y1, x2, y2 = max(0, x1), max(0, y1), min(img_width, x2), min(img_height, y2)
-                cropped_image = image.crop((x1, y1, x2, y2))
-                crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
-                cropped_image.save(crop_output_path, format='PNG')
-                logger.debug("Saved crop to %s", crop_output_path)
-
-            # Whiteout detected boxes
-            if filtered_boxes:
-                current_image = self.whiteout_boxes(current_image, [det['box'] for det in filtered_boxes])
-                region = self.get_bounding_region([det['box'] for det in filtered_boxes], img_width, img_height)
-
-            # Handle cases if ground truth is available
-
-            if actual_count is not None:
-                # Case 1: Detected count matches ground truth
-                if detected_count == actual_count:
-                    llava_response = self.count_x_in_image(current_image)
-                    check_flag = 1 if llava_response.upper() == "YES" else 0
-
-                # Case 2: Detected count is less than ground truth
-                elif detected_count < actual_count:
-                    retry = 0
-                    while True:
-                        retry += 1
-                        logger.info(
-                            "Running Grounding DINO retry %d (detected %d of %d)",
-                            retry, detected_count, actual_count,
-                        )
-                        if region:
-                            logger.debug("Searching masked region %s", region)
-                            x1, y1, x2, y2 = region
-                            region_image = current_image.crop((x1, y1, x2, y2))
-                        else:
-                            logger.debug("Searching the full masked image")
-                            region_image = current_image
-                        inputs = self.processor(images=region_image, text=text, return_tensors="pt").to(self.device)
-                        with torch.no_grad():
-                            outputs = self.model(**inputs)
-                        detection_results = self.processor.post_process_grounded_object_detection(
-                            outputs,
-                            inputs.input_ids,
-                            threshold=threshold,
-                            target_sizes=[region_image.size[::-1]]
-                        )
-                        new_boxes = []
-                        for result in detection_results:
-                            boxes = result["boxes"]
-                            scores = result["scores"]
-                            for box, score in zip(boxes, scores):
-                                x1_b, y1_b, x2_b, y2_b = box.tolist()
-                                box_area = (x2_b - x1_b) * (y2_b - y1_b)
-                                size_ratio = box_area / img_area
-                                if size_ratio <= max_size_ratio:
-                                    if region:
-                                        x1_b += x1
-                                        x2_b += x1
-                                        y1_b += y1
-                                        y2_b += y1
-                                    new_boxes.append({
-                                        'box': [x1_b, y1_b, x2_b, y2_b],
-                                        'score': score.item(),
-                                        'size_ratio': size_ratio
-                                    })
-                        logger.debug(
-                            "Retry %d returned %d candidate boxes and %d passed the size filter",
-                            retry, sum(len(result["boxes"]) for result in detection_results), len(new_boxes),
-                        )
-                        new_boxes = self.filter_overlapping_boxes(new_boxes)
-                        new_boxes = self.filter_contained_boxes(new_boxes)
-                        if not new_boxes:
-                            logger.info("Retry %d kept no new boxes. Stopping retries.", retry)
-                            break
-                        all_filtered_boxes.extend(new_boxes)
-                        detected_count = len(all_filtered_boxes)
-                        logger.info(
-                            "Retry %d added %d boxes (detected %d of %d)",
-                            retry, len(new_boxes), detected_count, actual_count,
-                        )
-                        # Save new cropped beetle images
-                        for i, detection in enumerate(new_boxes, len(all_filtered_boxes) - len(new_boxes) + 1):
-                            x1, y1, x2, y2 = [int(coord) for coord in detection['box']]
-                            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(img_width, x2), min(img_height, y2)
-                            cropped_image = image.crop((x1, y1, x2, y2))
-                            crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
-                            cropped_image.save(crop_output_path, format='PNG')
-                            logger.debug("Saved crop to %s", crop_output_path)
-                        current_image = self.whiteout_boxes(current_image, [det['box'] for det in new_boxes])
-                        region = self.get_bounding_region([det['box'] for det in all_filtered_boxes], img_width, img_height)
-                        if detected_count == actual_count:
-                            break
-                    llava_response = self.count_x_in_image(current_image)
-                    check_flag = 1 if llava_response.upper() == "YES" else 0
-
-                # Case 3: Detected count is greater than ground truth
-                else:
-                    llava_response = self.count_x_in_image(current_image)
-                    merge_flag = 1 if llava_response.upper() == "NO" else 0
-                    check_flag = 1 if llava_response.upper() == "YES" else 0
-
-            detection_coords = [det['box'] for det in all_filtered_boxes]
-            results[image_path] = all_filtered_boxes
-            count_records.append({
-                "filename": base_name + ".png",
-                "actual": actual_count,
-                "detected": detected_count,
-                "Check?": check_flag,
-                "Merge?": merge_flag,
-                "detections": detection_coords
-            })
-
-            if all_filtered_boxes:
-                draw_image = image.copy()
-                draw = ImageDraw.Draw(draw_image)
-                for detection in all_filtered_boxes:
-                    x1, y1, x2, y2 = detection['box']
-                    score = detection['score']
-                
-                    draw.rectangle([x1, y1, x2, y2], outline="red", width=4)
-                    draw.text((x1, y1 - 20), f"{score:.2f}", fill="red")
-                output_path = os.path.join(self.output_dir, f"{base_name}.png")
-                draw_image.save(output_path, format='PNG')
-                logger.debug("Saved annotated image to %s", output_path)
-
-            logger.info(
-                "Finished %s in %.1fs (ground truth %s, detected %d, check %d, merge %d)",
-                base_name, perf_counter() - image_started, actual_display,
-                detected_count, check_flag, merge_flag,
-            )
+        detect_image = partial(
+            self._detect_image, text=text, threshold=threshold,
+            min_size_ratio=min_size_ratio, max_size_ratio=max_size_ratio,
+        )
+        for image_path, boxes, record in self._iter_detections(detect_image, workers):
+            results[image_path] = boxes
+            count_records.append(record)
 
         count_df = pd.DataFrame(count_records)
         stats_path = os.path.join(self.output_dir, "GDino-Detection-Stats.csv")
@@ -411,6 +438,10 @@ def main():
         help="Process these images in the given order, using absolute paths or paths relative to --image-dir",
     )
     parser.add_argument(
+        "--workers", type=int, default=1,
+        help="Number of image workers sharing one set of models (default: 1)",
+    )
+    parser.add_argument(
         "--log-level", type=str.upper, choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO",
         help="Logging verbosity (default: INFO)",
     )
@@ -418,10 +449,14 @@ def main():
 
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be a positive integer")
+    if args.workers < 1:
+        parser.error("--workers must be a positive integer")
 
-    logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    log_prefix = "%(asctime)s %(levelname)s"
+    if args.workers > 1:
+        log_prefix += " [%(threadName)s]"
+    logging.basicConfig(format=f"{log_prefix} %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     logger.setLevel(args.log_level)
-    started = perf_counter()
     logger.info("Scanning %s for images", args.image_dir)
     image_paths = [
         os.path.join(root, file)
@@ -461,8 +496,10 @@ def main():
         metadata_file=args.metadata_file
     )
 
-    _, count_df = detector.detect_objects()
-    logger.info("Processed %d images in %.1fs", len(count_df), perf_counter() - started)
+    started = perf_counter()
+    _, count_df = detector.detect_objects(workers=args.workers)
+    elapsed = perf_counter() - started
+    logger.info("Processed %d images in %.1fs (%.2f images/s)", len(count_df), elapsed, len(count_df) / elapsed)
 
 
 if __name__ == "__main__":
