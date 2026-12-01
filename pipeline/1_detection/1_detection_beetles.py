@@ -1,15 +1,20 @@
+import argparse
+import logging
+import os
 import warnings
+from time import perf_counter
+
 warnings.filterwarnings("ignore")
 
-import os
 import torch
-import argparse
 import pandas as pd
 import numpy as np
-from tqdm import tqdm
 from PIL import Image, ImageDraw
 from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 from transformers import LlavaNextProcessor, LlavaNextForConditionalGeneration
+
+logger = logging.getLogger(__name__)
+
 
 class Detection:
     def __init__(self, image_paths, output_dir, model_id="IDEA-Research/grounding-dino-base", dino_prompt="a beetle.", metadata_file=None):
@@ -19,21 +24,26 @@ class Detection:
         self.dino_prompt = dino_prompt
         self.metadata_file = metadata_file
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.df = self._load_metadata() if metadata_file else None
+        logger.info("Loading Grounding DINO model %s on %s", model_id, self.device)
         self.processor = AutoProcessor.from_pretrained(model_id)
         self.model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id).to(self.device)
+        logger.info("Grounding DINO is ready")
         self.llava_processor, self.llava_model = self.setup_llava_model()
-        self.df = self._load_metadata() if metadata_file else None
         self.imagenet_mean = [123.675, 116.28, 103.53]
         
     def setup_llava_model(self):
         model_name = "llava-hf/llava-v1.6-mistral-7b-hf"
+        logger.info("Loading LLaVA model %s on %s", model_name, self.device)
         processor = LlavaNextProcessor.from_pretrained(model_name, use_fast=True)
         model = LlavaNextForConditionalGeneration.from_pretrained(
             model_name, torch_dtype=torch.float16, low_cpu_mem_usage=True
         ).to(self.device)
+        logger.info("LLaVA is ready")
         return processor, model
 
     def _load_metadata(self):
+        logger.info("Loading ground-truth metadata from %s", self.metadata_file)
         if self.metadata_file.endswith('.csv'):
             df = pd.read_csv(self.metadata_file)
             df = df.loc[:, ~df.columns.str.contains('^Unnamed')]
@@ -41,6 +51,7 @@ class Detection:
             df = pd.read_json(self.metadata_file)
         else:
             raise ValueError("Metadata file must be CSV or JSON")
+        logger.info("Loaded %d metadata rows", len(df))
         return df
 
     def compute_iou(self, box1, box2):
@@ -146,6 +157,7 @@ class Detection:
         return x1, y1, x2, y2
 
     def count_x_in_image(self, image):
+        logger.info("Running LLaVA beetle presence check")
         try:
             long_side = 336
             w, h = image.size
@@ -174,22 +186,31 @@ class Detection:
             response = self.llava_processor.decode(output[0], skip_special_tokens=True)
             assistant_response = response.split("ASSISTANT:")[-1].strip()
             answer = assistant_response.split()[-1]
+            logger.info("LLaVA presence check returned %s", answer)
             return answer
-        except Exception as e:
-            print(f"Error in LLaVA processing: {e}")
+        except Exception:
+            logger.exception("LLaVA processing failed. Using NO for the presence check.")
             return "NO"  # Default to NO on error to avoid blocking automation
 
     def detect_objects(self, text="a beetle.", threshold=0.2, min_size_ratio=0.03, max_size_ratio=0.15):
         os.makedirs(self.output_dir, exist_ok=True)
         results = {}
         count_records = []
+        logger.debug(
+            "Grounding DINO prompt %r, score threshold %.2f, initial box area ratios %.2f to %.2f",
+            text, threshold, min_size_ratio, max_size_ratio,
+        )
 
-        for image_path in tqdm(self.image_paths, desc="Processing ..."):
+        for image_number, image_path in enumerate(self.image_paths, start=1):
+            image_started = perf_counter()
+            logger.info("Processing image %d (%s)", image_number, image_path)
             image = Image.open(image_path).convert("RGB")
             img_width, img_height = image.size
+            logger.debug("Image dimensions %d x %d", img_width, img_height)
             img_area = img_width * img_height
             base_name = os.path.splitext(os.path.basename(image_path))[0]
             actual_count = self.extract_ground_truth(image_path)
+            actual_display = actual_count if actual_count is not None else "N/A"
             all_filtered_boxes = []
             current_image = image.copy()
             region = None
@@ -201,6 +222,7 @@ class Detection:
             os.makedirs(subfolder_path, exist_ok=True)
 
             # Initial Grounding DINO run
+            logger.info("Running initial Grounding DINO pass")
             inputs = self.processor(images=current_image, text=text, return_tensors="pt").to(self.device)
             with torch.no_grad():
                 outputs = self.model(**inputs)
@@ -224,10 +246,15 @@ class Detection:
                             'score': score.item(),
                             'size_ratio': size_ratio
                         })
+            logger.debug(
+                "Initial pass returned %d candidate boxes and %d passed the size filter",
+                sum(len(result["boxes"]) for result in detection_results), len(filtered_boxes),
+            )
             filtered_boxes = self.filter_overlapping_boxes(filtered_boxes)
             filtered_boxes = self.filter_contained_boxes(filtered_boxes)
             all_filtered_boxes.extend(filtered_boxes)
             detected_count = len(all_filtered_boxes)
+            logger.info("Initial pass kept %d boxes (ground truth %s)", detected_count, actual_display)
 
             # Save cropped beetle images from initial run
             for i, detection in enumerate(all_filtered_boxes, 1):
@@ -236,6 +263,7 @@ class Detection:
                 cropped_image = image.crop((x1, y1, x2, y2))
                 crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
                 cropped_image.save(crop_output_path, format='PNG')
+                logger.debug("Saved crop to %s", crop_output_path)
 
             # Whiteout detected boxes
             if filtered_boxes:
@@ -252,11 +280,19 @@ class Detection:
 
                 # Case 2: Detected count is less than ground truth
                 elif detected_count < actual_count:
+                    retry = 0
                     while True:
+                        retry += 1
+                        logger.info(
+                            "Running Grounding DINO retry %d (detected %d of %d)",
+                            retry, detected_count, actual_count,
+                        )
                         if region:
+                            logger.debug("Searching masked region %s", region)
                             x1, y1, x2, y2 = region
                             region_image = current_image.crop((x1, y1, x2, y2))
                         else:
+                            logger.debug("Searching the full masked image")
                             region_image = current_image
                         inputs = self.processor(images=region_image, text=text, return_tensors="pt").to(self.device)
                         with torch.no_grad():
@@ -286,12 +322,21 @@ class Detection:
                                         'score': score.item(),
                                         'size_ratio': size_ratio
                                     })
+                        logger.debug(
+                            "Retry %d returned %d candidate boxes and %d passed the size filter",
+                            retry, sum(len(result["boxes"]) for result in detection_results), len(new_boxes),
+                        )
                         new_boxes = self.filter_overlapping_boxes(new_boxes)
                         new_boxes = self.filter_contained_boxes(new_boxes)
                         if not new_boxes:
+                            logger.info("Retry %d kept no new boxes. Stopping retries.", retry)
                             break
                         all_filtered_boxes.extend(new_boxes)
                         detected_count = len(all_filtered_boxes)
+                        logger.info(
+                            "Retry %d added %d boxes (detected %d of %d)",
+                            retry, len(new_boxes), detected_count, actual_count,
+                        )
                         # Save new cropped beetle images
                         for i, detection in enumerate(new_boxes, len(all_filtered_boxes) - len(new_boxes) + 1):
                             x1, y1, x2, y2 = [int(coord) for coord in detection['box']]
@@ -299,6 +344,7 @@ class Detection:
                             cropped_image = image.crop((x1, y1, x2, y2))
                             crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
                             cropped_image.save(crop_output_path, format='PNG')
+                            logger.debug("Saved crop to %s", crop_output_path)
                         current_image = self.whiteout_boxes(current_image, [det['box'] for det in new_boxes])
                         region = self.get_bounding_region([det['box'] for det in all_filtered_boxes], img_width, img_height)
                         if detected_count == actual_count:
@@ -332,32 +378,80 @@ class Detection:
                 
                     draw.rectangle([x1, y1, x2, y2], outline="red", width=4)
                     draw.text((x1, y1 - 20), f"{score:.2f}", fill="red")
-                actual_display = actual_count if actual_count is not None else "N/A"
-                print(f"{base_name:<110} => True: {actual_display:<3}, DINO: {detected_count:<3}, Check?: {check_flag}, Merge?: {merge_flag}")
                 output_path = os.path.join(self.output_dir, f"{base_name}.png")
                 draw_image.save(output_path, format='PNG')
-            else:
-                print(f"No valid detections found: {base_name}")
+                logger.debug("Saved annotated image to %s", output_path)
+
+            logger.info(
+                "Finished %s in %.1fs (ground truth %s, detected %d, check %d, merge %d)",
+                base_name, perf_counter() - image_started, actual_display,
+                detected_count, check_flag, merge_flag,
+            )
 
         count_df = pd.DataFrame(count_records)
-        count_df.to_csv(os.path.join(self.output_dir, "GDino-Detection-Stats.csv"), index=False)
+        stats_path = os.path.join(self.output_dir, "GDino-Detection-Stats.csv")
+        count_df.to_csv(stats_path, index=False)
+        logger.info("Saved detection statistics to %s", stats_path)
         return results, count_df
 
-if __name__ == "__main__":
+
+def main():
     parser = argparse.ArgumentParser(description="Grounding DINO Object Detection with LLaVA")
     parser.add_argument("--image-dir", required=True, help="Directory containing input images")
     parser.add_argument("--output-dir", required=True, help="Directory to save detection results")
     parser.add_argument("--model-id", default="IDEA-Research/grounding-dino-base", help="Model identifier for Grounding DINO")
     parser.add_argument("--dino-prompt", default="a beetle.", help="Prompt for object detection with Grounding DINO")
     parser.add_argument("--metadata-file", default="/fs/ess/PAS2136/CarabidImaging/allIndividuals.csv", help="Path to CSV/JSON file with ground truth data")
+    parser.add_argument(
+        "--limit", type=int, metavar="N",
+        help="Process at most N images (sorted by path unless --images is supplied)",
+    )
+    parser.add_argument(
+        "--images", nargs="+", metavar="PATH",
+        help="Process these images in the given order, using absolute paths or paths relative to --image-dir",
+    )
+    parser.add_argument(
+        "--log-level", type=str.upper, choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO",
+        help="Logging verbosity (default: INFO)",
+    )
     args = parser.parse_args()
 
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be a positive integer")
+
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    logger.setLevel(args.log_level)
+    started = perf_counter()
+    logger.info("Scanning %s for images", args.image_dir)
     image_paths = [
         os.path.join(root, file)
         for root, _, files in os.walk(args.image_dir)
         for file in files
         if file.lower().endswith((".jpg", ".jpeg", ".png"))
     ]
+    if not image_paths:
+        parser.error(f"no JPG, JPEG, or PNG images found in {args.image_dir}")
+
+    discovered_count = len(image_paths)
+    if args.images:
+        available_paths = {os.path.normcase(os.path.abspath(path)): path for path in image_paths}
+        requested_paths = {
+            os.path.normcase(os.path.abspath(os.path.join(args.image_dir, path))): path
+            for path in args.images
+        }
+        missing = [name for path, name in requested_paths.items() if path not in available_paths]
+        if missing:
+            parser.error(f"images not found under {args.image_dir}: {', '.join(missing)}")
+        image_paths = [available_paths[path] for path in requested_paths]
+
+    if args.limit is not None:
+        if not args.images:
+            image_paths.sort()
+        image_paths = image_paths[:args.limit]
+
+    logger.info(
+        "Selected %d of %d images. Output directory %s", len(image_paths), discovered_count, args.output_dir,
+    )
 
     detector = Detection(
         image_paths=image_paths,
@@ -366,7 +460,10 @@ if __name__ == "__main__":
         dino_prompt=args.dino_prompt,
         metadata_file=args.metadata_file
     )
-    
-    results, count_df = detector.detect_objects()
-    print("\nDetection statistics saved to:", os.path.join(args.output_dir, "grouding-dino-detection-stats.csv"))
-    print("Detection complete!")
+
+    _, count_df = detector.detect_objects()
+    logger.info("Processed %d images in %.1fs", len(count_df), perf_counter() - started)
+
+
+if __name__ == "__main__":
+    main()
