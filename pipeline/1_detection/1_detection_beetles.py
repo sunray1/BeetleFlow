@@ -5,6 +5,7 @@ import warnings
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from time import perf_counter
 
@@ -18,6 +19,10 @@ from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 from transformers import LlavaNextProcessor, LlavaNextForConditionalGeneration
 
 logger = logging.getLogger(__name__)
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(path))
 
 
 class Detection:
@@ -393,12 +398,24 @@ class Detection:
                     future.cancel()
 
     def detect_objects(
-        self, text="a beetle.", threshold=0.2, min_size_ratio=0.03, max_size_ratio=0.15, *, workers=1
+        self, text="a beetle.", threshold=0.2, min_size_ratio=0.03, max_size_ratio=0.15,
+        *, workers=1, resume_stats=False,
     ):
         if workers < 1:
             raise ValueError("workers must be at least 1")
 
         os.makedirs(self.output_dir, exist_ok=True)
+        stats_path = os.path.join(self.output_dir, "GDino-Detection-Stats.csv")
+        previous_stats = None
+        if resume_stats:
+            try:
+                previous_stats = pd.read_csv(stats_path, dtype=str, keep_default_na=False)
+            except (FileNotFoundError, pd.errors.EmptyDataError):
+                logger.info("No existing detection statistics at %s", stats_path)
+            else:
+                if "filename" not in previous_stats.columns:
+                    raise ValueError(f"Missing filename column in {stats_path}")
+
         results = {}
         count_records = []
         logger.info("Processing images with up to %d workers", workers)
@@ -416,8 +433,25 @@ class Detection:
             count_records.append(record)
 
         count_df = pd.DataFrame(count_records)
-        stats_path = os.path.join(self.output_dir, "GDino-Detection-Stats.csv")
-        count_df.to_csv(stats_path, index=False)
+        stats_to_save = count_df
+        if previous_stats is not None:
+            updated_filenames = {os.path.normcase(record["filename"]) for record in count_records}
+            previous_filenames = previous_stats["filename"].map(os.path.normcase)
+            kept_stats = previous_stats.loc[~previous_filenames.isin(updated_filenames)]
+            stats_to_save = pd.concat([kept_stats, count_df], ignore_index=True)
+            logger.info("Keeping %d existing statistics rows", len(kept_stats))
+
+        # Publish the CSV after the new statistics are fully written.
+        temp_stats = NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=self.output_dir, suffix=".tmp", delete=False,
+        )
+        try:
+            with temp_stats:
+                stats_to_save.to_csv(temp_stats, index=False)
+            os.replace(temp_stats.name, stats_path)
+        finally:
+            if os.path.exists(temp_stats.name):
+                os.unlink(temp_stats.name)
         logger.info("Saved detection statistics to %s", stats_path)
         return results, count_df
 
@@ -436,6 +470,11 @@ def main():
     parser.add_argument(
         "--images", nargs="+", metavar="PATH",
         help="Process these images in the given order, using absolute paths or paths relative to --image-dir",
+    )
+    parser.add_argument(
+        "--start-from", metavar="PATH",
+        help="Start at this image and continue with the remaining selected images. "
+        "Use the path from the log or a path relative to --image-dir.",
     )
     parser.add_argument(
         "--workers", type=int, default=1,
@@ -469,9 +508,9 @@ def main():
 
     discovered_count = len(image_paths)
     if args.images:
-        available_paths = {os.path.normcase(os.path.abspath(path)): path for path in image_paths}
+        available_paths = {_path_key(path): path for path in image_paths}
         requested_paths = {
-            os.path.normcase(os.path.abspath(os.path.join(args.image_dir, path))): path
+            _path_key(os.path.join(args.image_dir, path)): path
             for path in args.images
         }
         missing = [name for path, name in requested_paths.items() if path not in available_paths]
@@ -479,9 +518,20 @@ def main():
             parser.error(f"images not found under {args.image_dir}: {', '.join(missing)}")
         image_paths = [available_paths[path] for path in requested_paths]
 
+    if args.limit is not None and not args.images:
+        image_paths.sort()
+
+    if args.start_from is not None:
+        positions = {_path_key(image_path): index for index, image_path in enumerate(image_paths)}
+        start_index = positions.get(_path_key(os.path.join(args.image_dir, args.start_from)))
+        if start_index is None:
+            start_index = positions.get(_path_key(args.start_from))
+        if start_index is None:
+            parser.error(f"--start-from image is not in the selected images: {args.start_from}")
+        logger.info("Starting at %s (skipping %d earlier images)", image_paths[start_index], start_index)
+        image_paths = image_paths[start_index:]
+
     if args.limit is not None:
-        if not args.images:
-            image_paths.sort()
         image_paths = image_paths[:args.limit]
 
     logger.info(
@@ -497,7 +547,7 @@ def main():
     )
 
     started = perf_counter()
-    _, count_df = detector.detect_objects(workers=args.workers)
+    _, count_df = detector.detect_objects(workers=args.workers, resume_stats=args.start_from is not None)
     elapsed = perf_counter() - started
     logger.info("Processed %d images in %.1fs (%.2f images/s)", len(count_df), elapsed, len(count_df) / elapsed)
 
