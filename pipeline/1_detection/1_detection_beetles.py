@@ -1,11 +1,13 @@
 import argparse
 import logging
 import os
+import re
 import warnings
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
-from tempfile import NamedTemporaryFile
+from contextlib import ExitStack, contextmanager
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from threading import Lock
 from time import perf_counter
 
@@ -19,10 +21,48 @@ from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 from transformers import LlavaNextProcessor, LlavaNextForConditionalGeneration
 
 logger = logging.getLogger(__name__)
+STATS_FILENAME = "GDino-Detection-Stats.csv"
 
 
 def _path_key(path):
     return os.path.normcase(os.path.abspath(path))
+
+
+def _image_basename(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _load_detection_stats(stats_path):
+    try:
+        stats = pd.read_csv(stats_path, dtype=str, keep_default_na=False)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        return None
+
+    if "filename" not in stats.columns:
+        raise ValueError(f"Missing filename column in {stats_path}")
+    return stats
+
+
+def _backup_detection_stats(stats_path):
+    if os.path.isfile(stats_path):
+        with open(stats_path, "rb") as source, NamedTemporaryFile(
+            dir=os.path.dirname(stats_path), prefix=f"{STATS_FILENAME}.", suffix=".bak", delete=False,
+        ) as backup:
+            copyfileobj(source, backup)
+        logger.info("Backed up detection statistics to %s", backup.name)
+
+
+def _save_detection_stats(stats_path, stats):
+    temp_stats = NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=os.path.dirname(stats_path), suffix=".tmp", delete=False,
+    )
+    try:
+        with temp_stats:
+            stats.to_csv(temp_stats, index=False)
+        os.replace(temp_stats.name, stats_path)
+    finally:
+        if os.path.exists(temp_stats.name):
+            os.unlink(temp_stats.name)
 
 
 class Detection:
@@ -225,24 +265,19 @@ class Detection:
     def _detect_image(
         self, image_number, image_path, actual_count, *, text, threshold, min_size_ratio, max_size_ratio
     ):
-        image_started = perf_counter()
         logger.info("Processing image %d (%s)", image_number, image_path)
         with Image.open(image_path) as source_image:
             image = source_image.convert("RGB")
         img_width, img_height = image.size
         logger.debug("Image dimensions %d x %d", img_width, img_height)
         img_area = img_width * img_height
-        base_name = os.path.splitext(os.path.basename(image_path))[0]
+        base_name = _image_basename(image_path)
         actual_display = actual_count if actual_count is not None else "N/A"
         all_filtered_boxes = []
         current_image = image.copy()
         region = None
         check_flag = 0
         merge_flag = 0
-
-        # Create subfolder for this image
-        subfolder_path = os.path.join(self.output_dir, base_name)
-        os.makedirs(subfolder_path, exist_ok=True)
 
         # Initial Grounding DINO run
         logger.info("Running initial Grounding DINO pass")
@@ -263,15 +298,6 @@ class Detection:
         all_filtered_boxes.extend(filtered_boxes)
         detected_count = len(all_filtered_boxes)
         logger.info("Initial pass kept %d boxes (ground truth %s)", detected_count, actual_display)
-
-        # Save cropped beetle images from initial run
-        for i, detection in enumerate(all_filtered_boxes, 1):
-            x1, y1, x2, y2 = [int(coord) for coord in detection['box']]
-            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(img_width, x2), min(img_height, y2)
-            cropped_image = image.crop((x1, y1, x2, y2))
-            crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
-            cropped_image.save(crop_output_path, format='PNG')
-            logger.debug("Saved crop to %s", crop_output_path)
 
         # Whiteout detected boxes
         if filtered_boxes:
@@ -325,14 +351,6 @@ class Detection:
                     "Retry %d added %d boxes (detected %d of %d)",
                     retry, len(new_boxes), detected_count, actual_count,
                 )
-                # Save new cropped beetle images
-                for i, detection in enumerate(new_boxes, len(all_filtered_boxes) - len(new_boxes) + 1):
-                    x1, y1, x2, y2 = [int(coord) for coord in detection['box']]
-                    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(img_width, x2), min(img_height, y2)
-                    cropped_image = image.crop((x1, y1, x2, y2))
-                    crop_output_path = os.path.join(subfolder_path, f"{base_name}_{i}.png")
-                    cropped_image.save(crop_output_path, format='PNG')
-                    logger.debug("Saved crop to %s", crop_output_path)
                 current_image = self.whiteout_boxes(current_image, [det['box'] for det in new_boxes])
                 region = self.get_bounding_region([det['box'] for det in all_filtered_boxes], img_width, img_height)
 
@@ -350,24 +368,71 @@ class Detection:
             "detections": detection_coords
         }
 
-        if all_filtered_boxes:
-            draw_image = image.copy()
-            draw = ImageDraw.Draw(draw_image)
-            for detection in all_filtered_boxes:
-                x1, y1, x2, y2 = detection['box']
-                score = detection['score']
-                draw.rectangle([x1, y1, x2, y2], outline="red", width=4)
-                draw.text((x1, y1 - 20), f"{score:.2f}", fill="red")
-            output_path = os.path.join(self.output_dir, f"{base_name}.png")
-            draw_image.save(output_path, format='PNG')
-            logger.debug("Saved annotated image to %s", output_path)
+        return image, all_filtered_boxes, count_record
 
-        logger.info(
-            "Finished %s in %.1fs (ground truth %s, detected %d, check %d, merge %d)",
-            base_name, perf_counter() - image_started, actual_display,
-            detected_count, check_flag, merge_flag,
-        )
-        return image_path, all_filtered_boxes, count_record
+    @contextmanager
+    def _save_image_outputs(self, image, base_name, detections):
+        crop_dir = os.path.join(self.output_dir, base_name)
+        annotated_name = f"{base_name}.png"
+        annotated_path = os.path.join(self.output_dir, annotated_name)
+
+        with TemporaryDirectory(dir=self.output_dir, prefix=".detection-") as staging_dir:
+            staged_files = []
+            img_width, img_height = image.size
+            for i, detection in enumerate(detections, 1):
+                x1, y1, x2, y2 = [int(coord) for coord in detection["box"]]
+                bounds = max(0, x1), max(0, y1), min(img_width, x2), min(img_height, y2)
+                filename = f"{base_name}_{i}.png"
+                staged_path = os.path.join(staging_dir, f"{filename}.tmp")
+                image.crop(bounds).save(staged_path, format="PNG")
+                staged_files.append((staged_path, os.path.join(crop_dir, filename)))
+
+            if detections:
+                draw_image = image.copy()
+                draw = ImageDraw.Draw(draw_image)
+                for detection in detections:
+                    x1, y1, x2, y2 = detection["box"]
+                    draw.rectangle([x1, y1, x2, y2], outline="red", width=4)
+                    draw.text((x1, y1 - 20), f"{detection['score']:.2f}", fill="red")
+                staged_path = os.path.join(staging_dir, f"{annotated_name}.tmp")
+                draw_image.save(staged_path, format="PNG")
+                staged_files.append((staged_path, annotated_path))
+
+            os.makedirs(crop_dir, exist_ok=True)
+            crop_pattern = re.compile(rf"{re.escape(os.path.normcase(base_name))}_[1-9][0-9]*\.png")
+            with os.scandir(crop_dir) as entries:
+                previous_files = [
+                    entry.path for entry in entries
+                    if crop_pattern.fullmatch(os.path.normcase(entry.name))
+                    and (entry.is_file(follow_symlinks=False) or entry.is_symlink())
+                ]
+            if os.path.isfile(annotated_path) or os.path.islink(annotated_path):
+                previous_files.append(annotated_path)
+
+            # Restore the previous files if publication or the CSV save fails.
+            retired_files = []
+            with ExitStack() as rollback:
+                if previous_files:
+                    retired_dir = mkdtemp(dir=self.output_dir, prefix=".detection-old-")
+                    rollback.callback(os.rmdir, retired_dir)
+                    for path in previous_files:
+                        retired_path = os.path.join(retired_dir, f"{os.path.basename(path)}.tmp")
+                        os.rename(path, retired_path)
+                        rollback.callback(os.rename, retired_path, path)
+                        retired_files.append(retired_path)
+
+                for staged_path, output_path in staged_files:
+                    os.rename(staged_path, output_path)
+                    rollback.callback(os.rename, output_path, staged_path)
+                    logger.debug("Saved detection image to %s", output_path)
+
+                yield
+                rollback.pop_all()
+
+            if retired_files:
+                for path in retired_files:
+                    os.unlink(path)
+                os.rmdir(retired_dir)
 
     def _iter_detections(self, detect_image, workers):
         images = enumerate(self.image_paths, start=1)
@@ -382,7 +447,7 @@ class Detection:
             max_pending = 2 * workers
             try:
                 for image_number, image_path in images:
-                    output_name = os.path.normcase(os.path.splitext(os.path.basename(image_path))[0])
+                    output_name = os.path.normcase(_image_basename(image_path))
                     # Images with the same output name must write in input order.
                     while len(pending) >= max_pending or output_name in pending:
                         _, future = pending.popitem(last=False)
@@ -399,60 +464,64 @@ class Detection:
 
     def detect_objects(
         self, text="a beetle.", threshold=0.2, min_size_ratio=0.03, max_size_ratio=0.15,
-        *, workers=1, resume_stats=False,
+        *, workers=1, resume_stats=True,
     ):
         if workers < 1:
             raise ValueError("workers must be at least 1")
 
         os.makedirs(self.output_dir, exist_ok=True)
-        stats_path = os.path.join(self.output_dir, "GDino-Detection-Stats.csv")
-        previous_stats = None
-        if resume_stats:
-            try:
-                previous_stats = pd.read_csv(stats_path, dtype=str, keep_default_na=False)
-            except (FileNotFoundError, pd.errors.EmptyDataError):
-                logger.info("No existing detection statistics at %s", stats_path)
-            else:
-                if "filename" not in previous_stats.columns:
-                    raise ValueError(f"Missing filename column in {stats_path}")
+        stats_path = os.path.join(self.output_dir, STATS_FILENAME)
+        previous_stats = _load_detection_stats(stats_path) if resume_stats else None
+        if previous_stats is not None:
+            previous_filenames = previous_stats["filename"].map(os.path.normcase)
+            logger.info("Loaded %d existing statistics rows from %s", len(previous_stats), stats_path)
 
         results = {}
-        count_records = []
+        count_records = {}
+        updated_filenames = set()
+        stats_lock = Lock()
         logger.info("Processing images with up to %d workers", workers)
         logger.debug(
             "Grounding DINO prompt %r, score threshold %.2f, initial box area ratios %.2f to %.2f",
             text, threshold, min_size_ratio, max_size_ratio,
         )
 
-        detect_image = partial(
-            self._detect_image, text=text, threshold=threshold,
-            min_size_ratio=min_size_ratio, max_size_ratio=max_size_ratio,
-        )
-        for image_path, boxes, record in self._iter_detections(detect_image, workers):
+        def detect_and_save(image_number, image_path, actual_count):
+            image_started = perf_counter()
+            image, boxes, record = self._detect_image(
+                image_number, image_path, actual_count, text=text, threshold=threshold,
+                min_size_ratio=min_size_ratio, max_size_ratio=max_size_ratio,
+            )
+            base_name = _image_basename(image_path)
+            with self._save_image_outputs(image, base_name, boxes):
+                with stats_lock:
+                    if not count_records:
+                        _backup_detection_stats(stats_path)
+
+                    filename = os.path.normcase(record["filename"])
+                    ordered_records = sorted([*count_records.items(), (image_number, record)])
+                    stats_to_save = pd.DataFrame(row for _, row in ordered_records)
+                    if previous_stats is not None:
+                        kept_stats = previous_stats.loc[~previous_filenames.isin(updated_filenames | {filename})]
+                        stats_to_save = pd.concat([kept_stats, stats_to_save], ignore_index=True)
+                    _save_detection_stats(stats_path, stats_to_save)
+                    count_records[image_number] = record
+                    updated_filenames.add(filename)
+
+            actual_display = actual_count if actual_count is not None else "N/A"
+            logger.info(
+                "Finished %s in %.1fs (ground truth %s, detected %d, check %d, merge %d)",
+                base_name, perf_counter() - image_started, actual_display,
+                record["detected"], record["Check?"], record["Merge?"],
+            )
+            return image_path, boxes, record
+
+        for image_path, boxes, _ in self._iter_detections(detect_and_save, workers):
             results[image_path] = boxes
-            count_records.append(record)
 
-        count_df = pd.DataFrame(count_records)
-        stats_to_save = count_df
-        if previous_stats is not None:
-            updated_filenames = {os.path.normcase(record["filename"]) for record in count_records}
-            previous_filenames = previous_stats["filename"].map(os.path.normcase)
-            kept_stats = previous_stats.loc[~previous_filenames.isin(updated_filenames)]
-            stats_to_save = pd.concat([kept_stats, count_df], ignore_index=True)
-            logger.info("Keeping %d existing statistics rows", len(kept_stats))
-
-        # Publish the CSV after the new statistics are fully written.
-        temp_stats = NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline="", dir=self.output_dir, suffix=".tmp", delete=False,
-        )
-        try:
-            with temp_stats:
-                stats_to_save.to_csv(temp_stats, index=False)
-            os.replace(temp_stats.name, stats_path)
-        finally:
-            if os.path.exists(temp_stats.name):
-                os.unlink(temp_stats.name)
-        logger.info("Saved detection statistics to %s", stats_path)
+        count_df = pd.DataFrame(count_records[number] for number in sorted(count_records))
+        if count_records:
+            logger.info("Saved detection statistics to %s", stats_path)
         return results, count_df
 
 
@@ -475,6 +544,10 @@ def main():
         "--start-from", metavar="PATH",
         help="Start at this image and continue with the remaining selected images. "
         "Use the path from the log or a path relative to --image-dir.",
+    )
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="Process selected images that are missing from the existing statistics CSV",
     )
     parser.add_argument(
         "--workers", type=int, default=1,
@@ -506,7 +579,7 @@ def main():
     if not image_paths:
         parser.error(f"no JPG, JPEG, or PNG images found in {args.image_dir}")
 
-    discovered_count = len(image_paths)
+    discovered_paths = image_paths
     if args.images:
         available_paths = {_path_key(path): path for path in image_paths}
         requested_paths = {
@@ -531,11 +604,27 @@ def main():
         logger.info("Starting at %s (skipping %d earlier images)", image_paths[start_index], start_index)
         image_paths = image_paths[start_index:]
 
+    if args.resume:
+        stats = _load_detection_stats(os.path.join(args.output_dir, STATS_FILENAME))
+        if stats is not None:
+            name_counts = Counter(os.path.normcase(f"{_image_basename(path)}.png") for path in discovered_paths)
+            saved_names = stats["filename"].map(os.path.normcase)
+            completed_names = {name for name in saved_names if name_counts[name] == 1}
+            remaining = [
+                path for path in image_paths
+                if os.path.normcase(f"{_image_basename(path)}.png") not in completed_names
+            ]
+            logger.info("Skipping %d images with saved statistics", len(image_paths) - len(remaining))
+            image_paths = remaining
+        if not image_paths:
+            logger.info("All selected images already have saved statistics")
+            return
+
     if args.limit is not None:
         image_paths = image_paths[:args.limit]
 
     logger.info(
-        "Selected %d of %d images. Output directory %s", len(image_paths), discovered_count, args.output_dir,
+        "Selected %d of %d images. Output directory %s", len(image_paths), len(discovered_paths), args.output_dir,
     )
 
     detector = Detection(
@@ -547,7 +636,7 @@ def main():
     )
 
     started = perf_counter()
-    _, count_df = detector.detect_objects(workers=args.workers, resume_stats=args.start_from is not None)
+    _, count_df = detector.detect_objects(workers=args.workers)
     elapsed = perf_counter() - started
     logger.info("Processed %d images in %.1fs (%.2f images/s)", len(count_df), elapsed, len(count_df) / elapsed)
 
