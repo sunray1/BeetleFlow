@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 STATS_FILENAME = "GDino-Detection-Stats.csv"
 DEFAULT_MIN_SIZE_RATIO = 0.03
 DEFAULT_MAX_SIZE_RATIO = 0.15
+DEFAULT_IOU_THRESHOLD = 0.4
 
 
 def _path_key(path):
@@ -32,6 +33,11 @@ def _path_key(path):
 
 def _image_basename(path):
     return os.path.splitext(os.path.basename(path))[0]
+
+
+def _box_area(box):
+    x1, y1, x2, y2 = box
+    return (x2 - x1) * (y2 - y1)
 
 
 def _load_detection_stats(stats_path):
@@ -120,9 +126,7 @@ class Detection:
         inter_width = max(0, xi2 - xi1)
         inter_height = max(0, yi2 - yi1)
         intersection = inter_width * inter_height
-        box1_area = (x2 - x1) * (y2 - y1)
-        box2_area = (x2g - x1g) * (y2g - y1g)
-        union = box1_area + box2_area - intersection
+        union = _box_area(box1) + _box_area(box2) - intersection
         return intersection / union if union > 0 else 0
 
     def compute_containment_ratio(self, small_box, large_box):
@@ -135,31 +139,38 @@ class Detection:
         inter_width = max(0, xi2 - xi1)
         inter_height = max(0, yi2 - yi1)
         intersection = inter_width * inter_height
-        small_area = (sx2 - sx1) * (sy2 - sy1)
+        small_area = _box_area(small_box)
         return intersection / small_area if small_area > 0 else 0
+
+    def _is_containment_duplicate(self, box1, box2, containment_threshold=0.6, size_ratio_threshold=0.75):
+        area1 = _box_area(box1)
+        area2 = _box_area(box2)
+        if area1 > area2:
+            box1, box2 = box2, box1
+            area1, area2 = area2, area1
+        return (
+            area1 < area2 * size_ratio_threshold
+            and self.compute_containment_ratio(box1, box2) > containment_threshold
+        )
 
     def filter_contained_boxes(self, detections, containment_threshold=0.6, size_ratio_threshold=0.75):
         if len(detections) <= 1:
             return detections
-        sorted_detections = sorted(detections, key=lambda x: x['score'], reverse=True)
-        keep = []
-        for i, detection in enumerate(sorted_detections):
-            current_box = detection['box']
-            current_area = (current_box[2] - current_box[0]) * (current_box[3] - current_box[1])
-            should_keep = True
-            for kept_detection in keep:
-                kept_box = kept_detection['box']
-                kept_area = (kept_box[2] - kept_box[0]) * (kept_box[3] - kept_box[1])
-                if current_area < kept_area * size_ratio_threshold:
-                    containment_ratio = self.compute_containment_ratio(current_box, kept_box)
-                    if containment_ratio > containment_threshold:
-                        should_keep = False
-                        break
-            if should_keep:
-                keep.append(detection)
-        return keep
 
-    def filter_overlapping_boxes(self, detections, iou_threshold=0.4):
+        # Check the larger boxes first so a high score on a small box cannot hide containment.
+        by_area = sorted(enumerate(detections), key=lambda item: _box_area(item[1]["box"]), reverse=True)
+        keep = []
+        for index, detection in by_area:
+            if not any(
+                self._is_containment_duplicate(detection["box"], kept["box"], containment_threshold, size_ratio_threshold)
+                for _, kept in keep
+            ):
+                keep.append((index, detection))
+
+        keep.sort(key=lambda item: (-item[1]["score"], item[0]))
+        return [detection for _, detection in keep]
+
+    def filter_overlapping_boxes(self, detections, iou_threshold=DEFAULT_IOU_THRESHOLD):
         if len(detections) <= 1:
             return detections
         sorted_detections = sorted(detections, key=lambda x: x['score'], reverse=True)
@@ -175,6 +186,19 @@ class Detection:
             if should_keep:
                 keep.append(detection)
         return keep
+
+    def _filter_duplicate_boxes(self, detections, previous=()):
+        if previous:
+            previous_boxes = [detection["box"] for detection in previous]
+            detections = [
+                detection for detection in detections
+                if not any(
+                    self.compute_iou(detection["box"], box) > DEFAULT_IOU_THRESHOLD
+                    or self._is_containment_duplicate(detection["box"], box)
+                    for box in previous_boxes
+                )
+            ]
+        return self.filter_contained_boxes(self.filter_overlapping_boxes(detections))
     
     def extract_ground_truth(self, image_path):
         if self.df is None:
@@ -295,8 +319,7 @@ class Detection:
             "Initial pass returned %d candidate boxes and %d passed the size filter",
             len(candidates), len(filtered_boxes),
         )
-        filtered_boxes = self.filter_overlapping_boxes(filtered_boxes)
-        filtered_boxes = self.filter_contained_boxes(filtered_boxes)
+        filtered_boxes = self._filter_duplicate_boxes(filtered_boxes)
         all_filtered_boxes.extend(filtered_boxes)
         detected_count = len(all_filtered_boxes)
         logger.info("Initial pass kept %d boxes (ground truth %s)", detected_count, actual_display)
@@ -342,8 +365,7 @@ class Detection:
                     "Retry %d returned %d candidate boxes and %d passed the size filter",
                     retry, len(candidates), len(new_boxes),
                 )
-                new_boxes = self.filter_overlapping_boxes(new_boxes)
-                new_boxes = self.filter_contained_boxes(new_boxes)
+                new_boxes = self._filter_duplicate_boxes(new_boxes, previous=all_filtered_boxes)
                 if not new_boxes:
                     logger.info("Retry %d kept no new boxes. Stopping retries.", retry)
                     break
