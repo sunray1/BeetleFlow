@@ -389,16 +389,17 @@ class Detection:
                 image.crop(bounds).save(staged_path, format="PNG")
                 staged_files.append((staged_path, os.path.join(crop_dir, filename)))
 
+            preview_image = image
             if detections:
-                draw_image = image.copy()
-                draw = ImageDraw.Draw(draw_image)
+                preview_image = image.copy()
+                draw = ImageDraw.Draw(preview_image)
                 for detection in detections:
                     x1, y1, x2, y2 = detection["box"]
                     draw.rectangle([x1, y1, x2, y2], outline="red", width=4)
                     draw.text((x1, y1 - 20), f"{detection['score']:.2f}", fill="red")
-                staged_path = os.path.join(staging_dir, f"{annotated_name}.tmp")
-                draw_image.save(staged_path, format="PNG")
-                staged_files.append((staged_path, annotated_path))
+            staged_path = os.path.join(staging_dir, f"{annotated_name}.tmp")
+            preview_image.save(staged_path, format="PNG")
+            staged_files.append((staged_path, annotated_path))
 
             os.makedirs(crop_dir, exist_ok=True)
             crop_pattern = re.compile(rf"{re.escape(os.path.normcase(base_name))}_[1-9][0-9]*\.png")
@@ -465,12 +466,14 @@ class Detection:
                     future.cancel()
 
     def detect_objects(
-        self, text="a beetle.", threshold=0.2,
+        self, text=None, threshold=0.2,
         min_size_ratio=DEFAULT_MIN_SIZE_RATIO, max_size_ratio=DEFAULT_MAX_SIZE_RATIO,
         *, workers=1, resume_stats=True,
     ):
         if workers < 1:
             raise ValueError("workers must be at least 1")
+        if text is None:
+            text = self.dino_prompt
 
         os.makedirs(self.output_dir, exist_ok=True)
         stats_path = os.path.join(self.output_dir, STATS_FILENAME)
