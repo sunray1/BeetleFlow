@@ -22,6 +22,8 @@ from transformers import LlavaNextProcessor, LlavaNextForConditionalGeneration
 
 logger = logging.getLogger(__name__)
 STATS_FILENAME = "GDino-Detection-Stats.csv"
+DEFAULT_MIN_SIZE_RATIO = 0.03
+DEFAULT_MAX_SIZE_RATIO = 0.15
 
 
 def _path_key(path):
@@ -463,7 +465,8 @@ class Detection:
                     future.cancel()
 
     def detect_objects(
-        self, text="a beetle.", threshold=0.2, min_size_ratio=0.03, max_size_ratio=0.15,
+        self, text="a beetle.", threshold=0.2,
+        min_size_ratio=DEFAULT_MIN_SIZE_RATIO, max_size_ratio=DEFAULT_MAX_SIZE_RATIO,
         *, workers=1, resume_stats=True,
     ):
         if workers < 1:
@@ -482,7 +485,7 @@ class Detection:
         stats_lock = Lock()
         logger.info("Processing images with up to %d workers", workers)
         logger.debug(
-            "Grounding DINO prompt %r, score threshold %.2f, initial box area ratios %.2f to %.2f",
+            "Grounding DINO prompt %r, score threshold %.2f, initial minimum box area ratio %g, maximum box area ratio %g",
             text, threshold, min_size_ratio, max_size_ratio,
         )
 
@@ -531,6 +534,14 @@ def main():
     parser.add_argument("--output-dir", required=True, help="Directory to save detection results")
     parser.add_argument("--model-id", default="IDEA-Research/grounding-dino-base", help="Model identifier for Grounding DINO")
     parser.add_argument("--dino-prompt", default="a beetle.", help="Prompt for object detection with Grounding DINO")
+    parser.add_argument(
+        "--min-size-ratio", type=float, default=DEFAULT_MIN_SIZE_RATIO, metavar="FRACTION",
+        help="Minimum box area as a fraction of the full image area on the initial pass (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--max-size-ratio", type=float, default=DEFAULT_MAX_SIZE_RATIO, metavar="FRACTION",
+        help="Maximum box area as a fraction of the full image area on all passes (default: %(default)s)",
+    )
     parser.add_argument("--metadata-file", default="/fs/ess/PAS2136/CarabidImaging/allIndividuals.csv", help="Path to CSV/JSON file with ground truth data")
     parser.add_argument(
         "--limit", type=int, metavar="N",
@@ -559,6 +570,10 @@ def main():
     )
     args = parser.parse_args()
 
+    if not 0 < args.max_size_ratio <= 1:
+        parser.error("--max-size-ratio must be greater than 0 and at most 1")
+    if not 0 <= args.min_size_ratio <= args.max_size_ratio:
+        parser.error("--min-size-ratio must be at least 0 and at most --max-size-ratio")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be a positive integer")
     if args.workers < 1:
@@ -636,7 +651,9 @@ def main():
     )
 
     started = perf_counter()
-    _, count_df = detector.detect_objects(workers=args.workers)
+    _, count_df = detector.detect_objects(
+        min_size_ratio=args.min_size_ratio, max_size_ratio=args.max_size_ratio, workers=args.workers,
+    )
     elapsed = perf_counter() - started
     logger.info("Processed %d images in %.1fs (%.2f images/s)", len(count_df), elapsed, len(count_df) / elapsed)
 
